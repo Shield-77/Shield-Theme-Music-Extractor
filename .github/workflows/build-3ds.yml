@@ -30,7 +30,24 @@ jobs:
           set -euxo pipefail
           apt-get update
           apt-get install -y --no-install-recommends curl unzip python3 ca-certificates g++ libogg-dev zlib1g-dev libvorbis-dev libvorbisidec-dev
-          dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-libarchive 3ds-libvorbisidec 3ds-libogg
+          # The official image already ships many portlibs. Avoid an unnecessary
+          # network refresh when all required libraries are available.
+          have_toolchain() {
+            test -x "$DEVKITARM/bin/arm-none-eabi-g++" || return 1
+            for lib in archive bz2 lzma zstd vorbisidec ogg z; do
+              test -f "$DEVKITPRO/portlibs/3ds/lib/lib${lib}.a" || return 1
+            done
+            for lib in ctru citro2d citro3d; do
+              test -f "$DEVKITPRO/libctru/lib/lib${lib}.a" || test -f "$DEVKITPRO/portlibs/3ds/lib/lib${lib}.a" || return 1
+            done
+            return 0
+          }
+          if have_toolchain; then
+            echo "Required devkitPro toolchain and portlibs already installed"
+          else
+            dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-libarchive 3ds-libvorbisidec 3ds-libogg
+            have_toolchain
+          fi
           command -v curl
           command -v unzip
           "$DEVKITARM/bin/arm-none-eabi-g++" --version
