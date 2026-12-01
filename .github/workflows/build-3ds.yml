@@ -1,0 +1,72 @@
+name: SHIELD - Build CIA and 3DSX
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    container:
+      image: devkitpro/devkitarm:20260610
+    defaults:
+      run:
+        shell: bash
+    env:
+      DEVKITPRO: /opt/devkitpro
+      DEVKITARM: /opt/devkitpro/devkitARM
+
+    steps:
+      - name: Checkout selected source
+        uses: actions/checkout@v4
+
+      - name: Install 3DS libraries
+        run: |
+          set -euxo pipefail
+          dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-libarchive 3ds-libvorbisidec 3ds-libogg
+          command -v curl
+          command -v unzip
+          "$DEVKITARM/bin/arm-none-eabi-g++" --version
+
+      - name: Install Linux CIA packaging tools
+        run: |
+          set -euxo pipefail
+          mkdir -p /tmp/shield-tools /tmp/shield-makerom /tmp/shield-banner
+          curl --fail --location --retry 3 'https://github.com/3DSGuy/Project_CTR/releases/download/makerom-v0.18.4/makerom-v0.18.4-ubuntu_x86_64.zip' -o /tmp/makerom.zip
+          curl --fail --location --retry 3 'https://github.com/Epicpkmn11/bannertool/releases/download/v1.2.2/bannertool.zip' -o /tmp/bannertool.zip
+          unzip -q /tmp/makerom.zip -d /tmp/shield-makerom
+          unzip -q /tmp/bannertool.zip -d /tmp/shield-banner
+          install -m 755 "$(find /tmp/shield-makerom -type f -name makerom -print -quit)" /tmp/shield-tools/makerom
+          install -m 755 /tmp/shield-banner/linux-x86_64/bannertool /tmp/shield-tools/bannertool
+          sha256sum /tmp/shield-tools/makerom /tmp/shield-tools/bannertool
+
+      - name: Clean and compile
+        run: |
+          set -euxo pipefail
+          export PATH="$DEVKITPRO/tools/bin:$DEVKITARM/bin:$PATH"
+          make clean
+          rm -f ShieldThemeMusicExtractor.cia
+          make -j2 cia MAKEROM_WIN=/tmp/shield-tools/makerom BANNERTOOL_WIN=/tmp/shield-tools/bannertool
+
+      - name: Verify and package outputs
+        run: |
+          set -euxo pipefail
+          test -s ShieldThemeMusicExtractor.cia
+          test -s ShieldThemeMusicExtractor.3dsx
+          test "$(od -An -tx1 -N4 ShieldThemeMusicExtractor.3dsx | tr -d ' \n')" = 33445358
+          mkdir -p dist
+          cp ShieldThemeMusicExtractor.cia ShieldThemeMusicExtractor.3dsx dist/
+          (cd dist && sha256sum *.cia *.3dsx > SHA256SUMS.txt && sha256sum -c SHA256SUMS.txt)
+          printf '%s\n' "$GITHUB_SHA" > dist/SOURCE-COMMIT.txt
+          ls -lh dist
+
+      - name: Downloadable test build
+        uses: actions/upload-artifact@v4
+        with:
+          name: SHIELD-Theme-Music-Extractor
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
