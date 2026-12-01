@@ -1,4 +1,4 @@
-﻿#---------------------------------------------------------------------------------
+#---------------------------------------------------------------------------------
 .SUFFIXES:
 #---------------------------------------------------------------------------------
 
@@ -68,13 +68,13 @@ LIBDIRS	:= $(PORTLIBS) $(CTRULIB)
 APP_TITLE := SHIELD Theme Music
 APP_DESCRIPTION := Preview and copy Anemone theme music
 APP_AUTHOR := SHIELD
-APP_VER := 11
+APP_VER := 12
 APP_PRODUCT_CODE := CTR-SBA
 APP_UNIQUE_ID := 0xBF753
 ICON := icon.png
 BANNER_IMAGE := banner.png
-BANNERTOOL_WIN ?= ../shield-dj-lite/tools/bannertool.exe
-MAKEROM_WIN ?= ../shield-dj-standard/tools/makerom.exe
+BANNERTOOL_WIN ?= bannertool
+MAKEROM_WIN ?= makerom
 
 
 #---------------------------------------------------------------------------------
@@ -192,7 +192,7 @@ endif
 #---------------------------------------------------------------------------------
 clean:
 	@echo clean ...
-	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(GFXBUILD)
+	@rm -fr $(BUILD) $(TARGET).3dsx $(OUTPUT).smdh $(TARGET).elf $(TARGET).cia $(TARGET).cia.tmp $(GFXBUILD)
 
 #---------------------------------------------------------------------------------
 $(GFXBUILD)/%.t3x	$(BUILD)/%.h	:	%.t3s
@@ -242,6 +242,7 @@ endif
 
 .PHONY: cia
 cia: all
-	@$(BANNERTOOL_WIN) makebanner -i banner.png -a silence.wav -o build/banner.bnr
-	@$(BANNERTOOL_WIN) makesmdh -s "$(APP_TITLE)" -l "$(APP_DESCRIPTION)" -p "$(APP_AUTHOR)" -i icon.png -o build/icon.icn
-	@$(MAKEROM_WIN) -f cia -o "$(TARGET).cia" -target t -desc app:4 -exefslogo -elf "$(OUTPUT).elf" -rsf cia.rsf -banner build/banner.bnr -icon build/icon.icn -DAPP_TITLE="$(APP_TITLE)" -DAPP_PRODUCT_CODE="$(APP_PRODUCT_CODE)" -DAPP_UNIQUE_ID="$(APP_UNIQUE_ID)" -ver $(APP_VER)
+	@"$(BANNERTOOL_WIN)" makebanner -i banner.png -a silence.wav -o build/banner.bnr
+	@"$(BANNERTOOL_WIN)" makesmdh -s "$(APP_TITLE)" -l "$(APP_DESCRIPTION)" -p "$(APP_AUTHOR)" -i icon.png -o build/icon.icn
+	@"$(MAKEROM_WIN)" -f cia -o "$(TARGET).cia.tmp" -target t -desc app:4 -exefslogo -elf "$(OUTPUT).elf" -rsf cia.rsf -banner build/banner.bnr -icon build/icon.icn -DAPP_TITLE="$(APP_TITLE)" -DAPP_PRODUCT_CODE="$(APP_PRODUCT_CODE)" -DAPP_UNIQUE_ID="$(APP_UNIQUE_ID)" -ver $(APP_VER)
+	@mv -f "$(TARGET).cia.tmp" "$(TARGET).cia"
