@@ -20,14 +20,14 @@
 
 static const char *THEMES_DIR = "sdmc:/themes";
 static const char *APP_DIR = "sdmc:/3ds/ShieldThemeAudio";
-static const char *PREVIEW_TEMP = "sdmc:/3ds/ShieldThemeAudio/preview.ogg";
+
 static const char *GUIDE_MARKER = "sdmc:/3ds/ShieldThemeAudio/guide.seen";
 static const size_t MAX_TRACKS = 512;
 static const size_t MAX_DEST_DIRS = 128;
 static const size_t MAX_SD_PATH_BYTES = 0x300;
 static const int MAX_THEME_DEPTH = 8;
 static const long MAX_OGG_BYTES = 64L*1024L*1024L;
-static const size_t MAX_PREVIEW_RAM_BYTES = 8u*1024u*1024u;
+static const size_t MAX_PREVIEW_RAM_BYTES = 2u*1024u*1024u;
 static const size_t AUDIO_SAMPLES = 8192;
 static const int AUDIO_BUFFERS = 6;
 
@@ -72,6 +72,10 @@ static bool bottomTextContext = false;
 static OggVorbis_File oggFile;
 static PreviewMemorySource previewMemorySource = {nullptr,0,0};
 static bool oggOpen = false, previewing = false, previewFromTemp = false;
+static std::atomic<bool> previewPreparing{false};
+static Track previewTrack;
+static std::string previewTempPath;
+static std::atomic<unsigned> previewFailure{0};
 static std::atomic<bool> previewStopRequested{false}, previewEof{false}, previewDecodeError{false};
 static bool audioReady = false, ndspInitialized = false;
 static int previewChannels = 2;
@@ -165,7 +169,19 @@ static std::string translateUiText(const std::string &s) {
         {"CHARGEMENT","LOADING"}, {"Analyse de SD:/themes et de ses dossiers","Scanning SD:/themes and its folders"},
         {"La liste s'affichera dès que l'analyse sera terminée.","The list appears when scanning is complete."},
         {"Dossier SD:/themes introuvable : créé.","SD:/themes folder was missing and has been created."},
-        {"Aucun BGM.ogg trouvé dans SD:/themes.","No BGM.ogg found in SD:/themes."}
+        {"Aucun BGM.ogg trouvé dans SD:/themes.","No BGM.ogg found in SD:/themes."},
+        {"COPIE RÉUSSIE","COPY COMPLETE"}, {"COPIE ANNULÉE","COPY CANCELLED"}, {"COPIE ÉCHOUÉE","COPY FAILED"},
+        {"RÉSULTAT DE COPIE","COPY RESULT"}, {"À VÉRIFIER","CHECK RESULT"}, {"DÉMARRAGE","STARTUP"},
+        {"Audio de la 3DS indisponible.","3DS audio unavailable."}, {"Impossible d'ouvrir ce BGM.ogg.","Cannot open this BGM.ogg."},
+        {"Format OGG non pris en charge.","Unsupported OGG format."}, {"Impossible de démarrer le décodage audio.","Cannot start audio decoding."},
+        {"Erreur de décodage OGG ou flux chaîné incompatible.","OGG decoding error or incompatible chained stream."}, {"Fin de l'écoute.","Preview ended."},
+        {"Impossible d'ouvrir ce dossier SD.","Cannot open SD folder."}, {"Liste limitée pour accélérer l'exploration.","Folder list limit reached."},
+        {"Ce dossier n'est plus accessible.","This folder is no longer accessible."}, {"Copie non terminée.","Copy incomplete."},
+        {"Destination occupée ou non valide.","Destination exists or is invalid."}, {"Copie réussie; sauvegarde .bak conservée.","Copy succeeded; .bak retained."},
+        {"Restauration impossible; ancienne copie conservée en .bak.","Restore failed; original retained as .bak."},
+        {"Copie annulée.","Copy cancelled."}, {"Le fichier est prêt dans le dossier indiqué.","File ready in selected folder."},
+        {"Impossible de démarrer la copie.","Cannot start copy."}, {"Nom ou chemin trop long pour la carte SD.","SD name or path too long."},
+        {"La source est déjà dans ce dossier. Rien n'a été copié.","Source already in this folder. Nothing copied."}
     };
     for (const auto &entry : entries)
         if (s == entry.fr) return entry.en;
@@ -245,6 +261,7 @@ static long previewMemoryTell(void *datasource) {
 }
 static ov_callbacks previewMemoryCallbacks={previewMemoryRead,previewMemorySeek,previewMemoryClose,previewMemoryTell};
 static void stopPreview();
+static std::string siblingTemp(const std::string &dest,const char *suffix);
 static bool zipFindBgm(const std::string &zip,std::string &entry,u64 &fileSize) {
     struct archive *a=archive_read_new(); if(!a) return false;
     archive_read_support_filter_none(a); archive_read_support_format_zip(a);
@@ -261,73 +278,76 @@ static bool zipFindBgm(const std::string &zip,std::string &entry,u64 &fileSize) 
     }
     archive_read_free(a); return found;
 }
-static bool loadZipEntryForPreview(const std::string &zip,const std::string &entry) {
-    if(previewMemorySource.data) free(previewMemorySource.data);
-    previewMemorySource={nullptr,0,0};
+static bool loadZipEntryForPreview(const Track &t) {
+    if(t.size==0 || t.size>MAX_PREVIEW_RAM_BYTES) return false;
     struct archive *a=archive_read_new(); if(!a) return false;
     archive_read_support_filter_none(a); archive_read_support_format_zip(a);
-    bool opened=archive_read_open_filename(a,zip.c_str(),16384)==ARCHIVE_OK;
     bool loaded=false;
-    if(opened) {
+    if(archive_read_open_filename(a,t.source.c_str(),16384)==ARCHIVE_OK) {
         struct archive_entry *e=nullptr;
-        while(archive_read_next_header(a,&e)==ARCHIVE_OK) {
+        while(!previewStopRequested.load() && archive_read_next_header(a,&e)==ARCHIVE_OK) {
             const char *p=archive_entry_pathname(e);
-            if(p && entry==p) {
+            if(p && t.entry==p) {
                 la_int64_t length=archive_entry_size(e);
-                if(length<=0 || (u64)length>MAX_PREVIEW_RAM_BYTES) break;
+                if(archive_entry_filetype(e)!=AE_IFREG || length<=0 || (u64)length!=t.size) break;
                 unsigned char *data=(unsigned char*)malloc((size_t)length);
                 if(!data) break;
                 size_t offset=0;
-                while(offset<(size_t)length) {
-                    la_ssize_t n=archive_read_data(a,data+offset,(size_t)length-offset);
+                while(!previewStopRequested.load() && offset<(size_t)length) {
+                    const size_t wanted=std::min<size_t>(32768,(size_t)length-offset);
+                    la_ssize_t n=archive_read_data(a,data+offset,wanted);
                     if(n<=0) break;
                     offset+=(size_t)n;
                 }
-                if(offset==(size_t)length) {
-                    previewMemorySource.data=data;
-                    previewMemorySource.size=(size_t)length;
-                    previewMemorySource.offset=0;
-                    loaded=true;
+                char extra;
+                if(!previewStopRequested.load() && offset==(size_t)length && archive_read_data(a,&extra,1)==0) {
+                    previewMemorySource={data,(size_t)length,0}; loaded=true;
                 } else free(data);
                 break;
             }
-            archive_read_data_skip(a);
+            if(archive_read_data_skip(a)<ARCHIVE_OK) break;
         }
         archive_read_close(a);
     }
     archive_read_free(a);
     return loaded;
 }
-static bool extractZipEntry(const std::string &zip,const std::string &entry,const std::string &outPath) {
+static bool extractPreviewToDisk(const Track &t) {
+    previewTempPath=siblingTemp(std::string(APP_DIR)+"/preview.ogg","tmp");
+    if(previewTempPath.empty()) return false;
     struct archive *a=archive_read_new(); if(!a) return false;
     archive_read_support_filter_none(a); archive_read_support_format_zip(a);
     bool ok=false;
-    if(archive_read_open_filename(a,zip.c_str(),16384)==ARCHIVE_OK) {
+    if(archive_read_open_filename(a,t.source.c_str(),16384)==ARCHIVE_OK) {
         struct archive_entry *e=nullptr;
-        while(archive_read_next_header(a,&e)==ARCHIVE_OK) {
+        while(!previewStopRequested.load() && archive_read_next_header(a,&e)==ARCHIVE_OK) {
             const char *p=archive_entry_pathname(e);
-            if(p && entry==p) {
+            if(p && t.entry==p) {
                 la_int64_t size=archive_entry_size(e);
-                if(size<=0 || size>MAX_OGG_BYTES) break;
-                FILE *out=fopen(outPath.c_str(),"wb");
+                if(archive_entry_filetype(e)!=AE_IFREG || size<=0 || size>MAX_OGG_BYTES || (u64)size!=t.size) break;
+                FILE *out=fopen(previewTempPath.c_str(),"wb");
                 if(out) {
-                    const size_t bufferSize=16*1024;
-                    char *buf=(char*)malloc(bufferSize);
+                    previewFromTemp=true;
+                    char *buf=(char*)malloc(32768);
                     if(buf) {
-                        la_ssize_t n; ok=true;
-                        while((n=archive_read_data(a,buf,bufferSize))>0) if(fwrite(buf,1,(size_t)n,out)!=(size_t)n) { ok=false; break; }
-                        if(n<0) ok=false;
+                        la_ssize_t n=0; u64 written=0; ok=true;
+                        while(!previewStopRequested.load() && (n=archive_read_data(a,buf,32768))>0) {
+                            if((u64)n>t.size-written || fwrite(buf,1,(size_t)n,out)!=(size_t)n) { ok=false; break; }
+                            written+=(u64)n;
+                        }
+                        if(n<0 || written!=t.size || previewStopRequested.load()) ok=false;
                         free(buf);
                     }
                     if(fclose(out)!=0) ok=false;
                 }
                 break;
             }
-            archive_read_data_skip(a);
+            if(archive_read_data_skip(a)<ARCHIVE_OK) break;
         }
-        archive_read_close(a);
+        if(archive_read_close(a)!=ARCHIVE_OK) ok=false;
     }
-    archive_read_free(a); if(!ok) remove(outPath.c_str()); return ok;
+    archive_read_free(a);
+    return ok;
 }
 static void scanThemeFolder(const std::string &folder,int depth,std::vector<Track> &found) {
     if(scanCancelled.load()) return;
@@ -409,8 +429,9 @@ static void stopPreview() {
     if(oggOpen) { ov_clear(&oggFile); oggOpen=false; }
     if(previewMemorySource.data) free(previewMemorySource.data);
     previewMemorySource={nullptr,0,0};
-    previewing=false; previewEof=false; previewDecodeError=false;
-    if(previewFromTemp) { remove(PREVIEW_TEMP); previewFromTemp=false; }
+    previewing=false; previewPreparing=false; previewFailure=0; previewEof=false; previewDecodeError=false;
+    if(previewFromTemp) { remove(previewTempPath.c_str()); previewFromTemp=false; }
+    previewTempPath.clear();
 }
 
 static size_t decodePreviewBuffer(s16 *output, bool *reachedEof) {
@@ -441,8 +462,7 @@ static size_t decodePreviewBuffer(s16 *output, bool *reachedEof) {
     return used;
 }
 
-static void previewWorker(void *unused) {
-    (void)unused;
+static void decodePreviewLoop() {
     while(!previewStopRequested) {
         bool filled=false;
         if(!previewEof && !previewDecodeError) {
@@ -463,54 +483,55 @@ static void previewWorker(void *unused) {
                 if(reachedEof) previewEof=true;
             }
         }
-        svcSleepThread(filled?1000000LL:5000000LL);
+        if(previewEof.load() || previewDecodeError.load()) break;
+        if(!filled) svcSleepThread(10000000LL);
     }
 }
 
-static bool startPreview(const Track &t) {
-    stopPreview();
-    if(!audioReady) { setToast("Audio de la 3DS indisponible."); return false; }
+static void previewWorker(void *) {
+    const Track &t=previewTrack;
     bool opened=false;
-    previewFromTemp=false;
-    if(t.zipped && loadZipEntryForPreview(t.source,t.entry)) {
-        if(ov_open_callbacks(&previewMemorySource,&oggFile,nullptr,0,previewMemoryCallbacks)>=0) opened=true;
-        else {
-            free(previewMemorySource.data);
-            previewMemorySource={nullptr,0,0};
-            setToast("Impossible d'ouvrir ce BGM.ogg."); return false;
-        }
-    } else {
-        bool ready=t.zipped?extractZipEntry(t.source,t.entry,PREVIEW_TEMP):true;
-        const char *path=t.zipped?PREVIEW_TEMP:t.source.c_str();
-        FILE *audioFile=ready?fopen(path,"rb"):nullptr;
-        if(audioFile && ov_open(audioFile,&oggFile,nullptr,0)>=0) {
-            opened=true; previewFromTemp=t.zipped;
-        } else {
-            if(audioFile) fclose(audioFile);
-            if(t.zipped) remove(PREVIEW_TEMP);
-            setToast("Impossible d'ouvrir ce BGM.ogg."); return false;
+    if(t.zipped && loadZipEntryForPreview(t)) {
+        opened=ov_open_callbacks(&previewMemorySource,&oggFile,nullptr,0,previewMemoryCallbacks)>=0;
+    } else if(!previewStopRequested.load()) {
+        bool ready=!t.zipped || extractPreviewToDisk(t);
+        if(ready && !previewStopRequested.load()) {
+            FILE *f=fopen(t.zipped?previewTempPath.c_str():t.source.c_str(),"rb");
+            if(f) { opened=ov_open(f,&oggFile,nullptr,0)>=0; if(!opened) fclose(f); }
         }
     }
-    if(!opened) { setToast("Impossible d'ouvrir ce BGM.ogg."); return false; }
+    if(!opened) { previewFailure=1; previewPreparing=false; return; }
     oggOpen=true;
+    if(previewStopRequested.load()) { previewPreparing=false; return; }
     vorbis_info *info=ov_info(&oggFile,0);
     if(!info || (info->channels!=1 && info->channels!=2) || info->rate<8000 || info->rate>96000) {
-        stopPreview(); setToast("Format OGG non pris en charge."); return false;
+        previewFailure=2; previewPreparing=false; return;
     }
     previewChannels=info->channels; previewRate=info->rate;
     ndspChnReset(0); ndspChnSetInterp(0,NDSP_INTERP_LINEAR);
     ndspChnSetRate(0,(float)info->rate);
     ndspChnSetFormat(0,previewChannels==1?NDSP_FORMAT_MONO_PCM16:NDSP_FORMAT_STEREO_PCM16);
     float mix[12]={1.0f,1.0f,0,0,0,0,0,0,0,0,0,0}; ndspChnSetMix(0,mix);
-    previewStopRequested=false; previewEof=false; previewDecodeError=false; previewing=true;
-    previewWorkerThread=threadCreate(previewWorker,NULL,16*1024,0x28,-2,false);
+    previewPreparing=false;
+    decodePreviewLoop();
+}
+static bool startPreview(const Track &t) {
+    stopPreview();
+    if(!audioReady) { setToast("Audio de la 3DS indisponible."); return false; }
+    previewTrack=t;
+    previewStopRequested=false; previewPreparing=true; previewFailure=0;
+    previewing=true;
+    previewWorkerThread=threadCreate(previewWorker,NULL,64*1024,0x28,-2,false);
     if(!previewWorkerThread) {
         stopPreview(); setToast("Impossible de démarrer le décodage audio."); return false;
     }
-    setToast("Préécoute en cours. Y ou B pour arrêter."); return true;
+    return true;
 }
 static void pumpPreview() {
-    if(!previewing || !oggOpen) return;
+    if(!previewing || previewPreparing.load()) return;
+    unsigned failure=previewFailure.load();
+    if(failure) { stopPreview(); setToast(failure==1?"Impossible d'ouvrir ce BGM.ogg.":"Format OGG non pris en charge."); return; }
+    if(!oggOpen) return;
     if(previewDecodeError) {
         stopPreview(); setToast("Erreur de décodage OGG ou flux chaîné incompatible."); return;
     }
@@ -634,7 +655,7 @@ static void copyWorker(void *) {
     if(workerResult==COPY_RESULT_SUCCESS) {
         copyPercent=100;
         if(workerDetail=="Copie non terminée.") workerDetail="Le fichier est prêt dans le dossier indiqué.";
-    } else if(copyCancelled.load()) {
+    } else if(copyCancelled.load() && workerDetail=="Copie non terminée.") {
         workerResult=COPY_RESULT_CANCELLED;
         workerDetail="Copie annulée.";
     }
@@ -779,7 +800,7 @@ static void drawTopScreen() {
         else snprintf(sizeText,sizeof(sizeText),"%llu KB",(unsigned long long)((t.size+1023u)/1024u));
         drawText("Taille :",105,145,0.30f,C_CYAN); drawText(sizeText,150,143,0.34f,C_WHITE);
         drawText("État :",105,167,0.30f,C_CYAN);
-        drawText(previewing?"En lecture":"Prête à copier",150,165,0.34f,previewing?C_GREEN:C_WHITE);
+        drawText(previewPreparing.load()?(uiLanguage.french?"Préparation...":"Preparing..."):(previewing?"En lecture":"Prête à copier"),150,165,0.34f,previewing?C_GREEN:C_WHITE);
         rect(29,194,336,1,C_EDGE);
         drawText(previewing?"Y : ARRÊTER L'ÉCOUTE":"Y : ÉCOUTER AVANT DE COPIER",32,201,0.28f,C_CYAN);
     } else {
@@ -790,7 +811,7 @@ static void drawTopScreen() {
     }
     if(!toast.empty() && osGetTime()<toastUntil) {
         rect(22,178,356,34,RGBA(19,51,73));
-        drawText(fitText(toast,54),31,185,0.31f,C_WHITE);
+        drawText(fitText(translateUiText(toast),54),31,185,0.31f,C_WHITE);
     }
     topTextContext = false;
 }
@@ -826,7 +847,7 @@ static void drawDestBottom() {
     bool currentSelected=destSelected==0;
     rect(10,36,300,29,currentSelected?C_CYAN:C_PANEL2);
     rect(10,36,currentSelected?3:1,29,currentSelected?C_CYAN:C_EDGE);
-    std::string currentLabel=destPath=="sdmc:/"?"DOSSIER ACTUEL : CARTE SD":"DOSSIER ACTUEL : "+leafName(destPath);
+    std::string currentLabel=(uiLanguage.french?"DOSSIER ACTUEL : ":"CURRENT FOLDER: ")+(destPath=="sdmc:/"?std::string(uiLanguage.french?"CARTE SD":"SD CARD"):leafName(destPath));
     drawText(fitText(currentLabel,31),20,41,0.31f,currentSelected?C_BG:C_WHITE);
     const int rows=4;
     for(int row=0;row<rows;row++) {
@@ -875,7 +896,7 @@ static void drawCopyResult() {
     drawText(fitText(leafName(pendingOutputPath),37),120,119,0.32f,C_WHITE);
     drawText("DOSSIER :",31,148,0.31f,C_CYAN);
     drawText(fitText(destPath,42),120,146,0.30f,C_WHITE);
-    drawText(fitText(copyResultDetail,55),31,184,0.29f,success?C_GREEN:(cancelled?C_GOLD:C_WHITE));
+    drawText(fitText(translateUiText(copyResultDetail),55),31,184,0.29f,success?C_GREEN:(cancelled?C_GOLD:C_WHITE));
 
     topTextContext = false;
     bottomTextContext = true;
@@ -964,7 +985,7 @@ static void drawLoading() {
     rect(12,22,296,194,C_PANEL); rect(12,22,296,2,C_CYAN);
     drawText("CHARGEMENT",28,41,0.48f,C_WHITE);
     drawText("Analyse de SD:/themes et de ses dossiers",28,82,0.34f,C_MUTED);
-    char count[48]; snprintf(count,sizeof(count),"Éléments examinés : %lu",(unsigned long)scanEntriesVisited.load());
+    char count[48]; snprintf(count,sizeof(count),uiLanguage.french?"Éléments examinés : %lu":"Entries scanned: %lu",(unsigned long)scanEntriesVisited.load());
     drawText(count,28,111,0.36f,C_CYAN);
     rect(28,151,264,8,C_EDGE);
     unsigned phase=(unsigned)((osGetTime()/80)%24);
