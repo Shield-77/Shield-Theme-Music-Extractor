@@ -76,6 +76,9 @@ static std::atomic<bool> previewPreparing{false};
 static Track previewTrack;
 static std::string previewTempPath;
 static std::atomic<unsigned> previewFailure{0};
+// Only the decoder thread accesses buffer offsets; the UI reads published milliseconds.
+static std::atomic<u32> previewPositionMs{0}, previewDurationMs{0};
+static std::atomic<bool> previewDrained{false};
 static std::atomic<bool> previewStopRequested{false}, previewEof{false}, previewDecodeError{false};
 static bool audioReady = false, ndspInitialized = false;
 static int previewChannels = 2;
@@ -432,6 +435,7 @@ static void stopPreview() {
     previewing=false; previewPreparing=false; previewFailure=0; previewEof=false; previewDecodeError=false;
     if(previewFromTemp) { remove(previewTempPath.c_str()); previewFromTemp=false; }
     previewTempPath.clear();
+    previewPositionMs=0; previewDurationMs=0; previewDrained=false;
 }
 
 static size_t decodePreviewBuffer(s16 *output, bool *reachedEof) {
@@ -462,28 +466,60 @@ static size_t decodePreviewBuffer(s16 *output, bool *reachedEof) {
     return used;
 }
 
+static u32 framesToMs(u64 frames,long rate) {
+    if(rate<=0) return 0;
+    return (u32)std::min<u64>(0xffffffffULL,frames*1000/(u64)rate);
+}
 static void decodePreviewLoop() {
-    while(!previewStopRequested) {
+    u64 bufferStart[AUDIO_BUFFERS]={0};
+    u64 nextFrame=0;
+    while(!previewStopRequested.load()) {
+        // Sample position is relative to the currently playing NDSP wave buffer.
+        // Match its sequence number before translating to an absolute position.
+        const u16 seq=ndspChnGetWaveBufSeq(0);
+        const u32 pos=ndspChnGetSamplePos(0);
+        if(seq && seq==ndspChnGetWaveBufSeq(0)) {
+            for(int i=0;i<AUDIO_BUFFERS;i++) {
+                if(audioWaves[i].sequence_id!=seq || audioWaves[i].status!=NDSP_WBUF_PLAYING) continue;
+                u32 ms=framesToMs(bufferStart[i]+std::min<u32>(pos,audioWaves[i].nsamples),previewRate);
+                u32 duration=previewDurationMs.load();
+                if(duration) ms=std::min(ms,duration);
+                if(ms>previewPositionMs.load()) previewPositionMs=ms;
+                break;
+            }
+        }
+        if(previewDecodeError.load()) break;
         bool filled=false;
-        if(!previewEof && !previewDecodeError) {
-            for(int i=0;i<AUDIO_BUFFERS && !previewStopRequested && !previewEof && !previewDecodeError;i++) {
+        if(!previewEof.load()) {
+            for(int i=0;i<AUDIO_BUFFERS && !previewStopRequested.load();i++) {
                 if(audioWaves[i].status!=NDSP_WBUF_DONE && audioWaves[i].status!=NDSP_WBUF_FREE) continue;
                 bool reachedEof=false;
                 size_t bytes=decodePreviewBuffer(audioMemory[i],&reachedEof);
+                if(previewDecodeError.load() || previewStopRequested.load()) break;
                 if(bytes) {
                     DSP_FlushDataCache(audioMemory[i],(u32)bytes);
                     memset(&audioWaves[i],0,sizeof(audioWaves[i]));
                     audioWaves[i].data_vaddr=audioMemory[i];
                     audioWaves[i].nsamples=(u32)(bytes/((size_t)previewChannels*sizeof(s16)));
+                    bufferStart[i]=nextFrame;
+                    nextFrame+=audioWaves[i].nsamples;
                     ndspChnWaveBufAdd(0,&audioWaves[i]);
                     filled=true;
-                    if(reachedEof) previewEof=true;
-                    break;
                 }
                 if(reachedEof) previewEof=true;
+                if(bytes || reachedEof) break;
             }
         }
-        if(previewEof.load() || previewDecodeError.load()) break;
+        if(previewEof.load()) {
+            bool queued=false;
+            for(int i=0;i<AUDIO_BUFFERS;i++)
+                if(audioWaves[i].status==NDSP_WBUF_QUEUED || audioWaves[i].status==NDSP_WBUF_PLAYING) queued=true;
+            if(!queued) {
+                previewPositionMs=framesToMs(nextFrame,previewRate);
+                previewDrained=true;
+                break;
+            }
+        }
         if(!filled) svcSleepThread(10000000LL);
     }
 }
@@ -508,6 +544,8 @@ static void previewWorker(void *) {
         previewFailure=2; previewPreparing=false; return;
     }
     previewChannels=info->channels; previewRate=info->rate;
+    const ogg_int64_t total=ov_pcm_total(&oggFile,-1);
+    previewDurationMs=total>0?framesToMs((u64)total,previewRate):0;
     ndspChnReset(0); ndspChnSetInterp(0,NDSP_INTERP_LINEAR);
     ndspChnSetRate(0,(float)info->rate);
     ndspChnSetFormat(0,previewChannels==1?NDSP_FORMAT_MONO_PCM16:NDSP_FORMAT_STEREO_PCM16);
@@ -535,11 +573,7 @@ static void pumpPreview() {
     if(previewDecodeError) {
         stopPreview(); setToast("Erreur de décodage OGG ou flux chaîné incompatible."); return;
     }
-    if(previewEof) {
-        bool queued=false;
-        for(int i=0;i<AUDIO_BUFFERS;i++) if(audioWaves[i].status==NDSP_WBUF_QUEUED || audioWaves[i].status==NDSP_WBUF_PLAYING) queued=true;
-        if(!queued) { stopPreview(); setToast("Fin de l'écoute."); }
-    }
+    if(previewDrained.load()) { stopPreview(); setToast("Fin de l'écoute."); }
 }
 
 // Stage data beside the destination; never open the existing destination for writing.
@@ -801,7 +835,16 @@ static void drawTopScreen() {
         drawText("Taille :",105,145,0.30f,C_CYAN); drawText(sizeText,150,143,0.34f,C_WHITE);
         drawText("État :",105,167,0.30f,C_CYAN);
         drawText(previewPreparing.load()?(uiLanguage.french?"Préparation...":"Preparing..."):(previewing?"En lecture":"Prête à copier"),150,165,0.34f,previewing?C_GREEN:C_WHITE);
-        rect(29,194,336,1,C_EDGE);
+        // Reuse the existing separator strip; retain the Y command position.
+        const u32 duration=previewDurationMs.load(), position=previewPositionMs.load();
+        if(previewing && !previewPreparing.load() && duration) {
+            rect(29,192,336,4,C_EDGE);
+            rect(29,192,336.0f*(float)std::min(position,duration)/(float)duration,4,C_CYAN);
+            char timing[32];
+            const unsigned p=position/1000,d=duration/1000;
+            snprintf(timing,sizeof(timing),"%u:%02u / %u:%02u",p/60,p%60,d/60,d%60);
+            drawText(timing,260,201,0.25f,C_WHITE);
+        } else rect(29,194,336,1,C_EDGE);
         drawText(previewing?"Y : ARRÊTER L'ÉCOUTE":"Y : ÉCOUTER AVANT DE COPIER",32,201,0.28f,C_CYAN);
     } else {
         drawText("AUCUN BGM.OGG",31,74,0.55f,C_WHITE);
