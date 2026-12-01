@@ -20,6 +20,7 @@
 #include "../include/shield_language_choice.h"
 #include "../include/shield_copy_safety.h"
 #include "../include/shield_ogg_check.h"
+#include "../include/shield_vorbis_check.h"
 
 static const char *THEMES_DIR = "sdmc:/themes";
 static const char *APP_DIR = "sdmc:/3ds/ShieldThemeAudio";
@@ -742,29 +743,7 @@ static bool validateStaged(const std::string &p,u64 expected,uLong expectedCrc) 
         fclose(f); if(!copyCancelled.load()) workerDetail="Fichier OGG invalide ou copie altérée."; return false;
     }
     copyPhase=2; copyPercent=0;
-    OggVorbis_File check;
-    if(ov_open(f,&check,nullptr,0)<0) { fclose(f); workerDetail="Audio Vorbis invalide ou incompatible."; return false; }
-    vorbis_info *info=ov_info(&check,0);
-    bool ok=info && (info->channels==1 || info->channels==2) && info->rate>=8000 && info->rate<=96000;
-    const int channels=ok?info->channels:0;
-    const long rate=ok?info->rate:0;
-    const ogg_int64_t expectedFrames=ok?ov_pcm_total(&check,-1):0;
-    u64 frames=0;
-    char *pcm=ok?(char*)malloc(8192):nullptr;
-    if(!pcm || expectedFrames<=0) ok=false;
-    while(ok && !copyCancelled.load()) {
-        int stream=0;
-        long n=ov_read(&check,pcm,8192,&stream);
-        if(n==0) break;
-        if(n<0) { ok=false; break; }
-        vorbis_info *current=ov_info(&check,stream);
-        if(!current || current->channels!=channels || current->rate!=rate || n%(channels*2)!=0) { ok=false; break; }
-        frames+=(u64)n/(channels*2);
-        if(frames>(u64)expectedFrames) { ok=false; break; }
-        reportCopyProgress(frames,(u64)expectedFrames);
-    }
-    free(pcm); ov_clear(&check);
-    const bool valid=ok && !copyCancelled.load() && frames==(u64)expectedFrames;
+    const bool valid=shieldvorbis::validate(f,[](){return copyCancelled.load();},[](uint64_t n,uint64_t total){reportCopyProgress(n,total);});
     if(!valid && !copyCancelled.load()) workerDetail="Audio Vorbis invalide ou incompatible.";
     return valid;
 }

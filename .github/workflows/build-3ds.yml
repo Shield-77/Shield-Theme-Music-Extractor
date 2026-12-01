@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euxo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends curl unzip python3 ca-certificates g++ libogg-dev zlib1g-dev
+          apt-get install -y --no-install-recommends curl unzip python3 ca-certificates g++ libogg-dev zlib1g-dev libvorbis-dev libvorbisidec-dev
           dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-libarchive 3ds-libvorbisidec 3ds-libogg
           command -v curl
           command -v unzip
@@ -42,6 +42,11 @@ jobs:
           /tmp/shield-copy-safety
           /usr/bin/g++ -std=c++14 -Wall -Wextra -Werror tests/ogg_check.cpp -logg -lz -o /tmp/shield-ogg-check
           /tmp/shield-ogg-check
+          mkdir -p /tmp/shield-vorbis-fixtures
+          /usr/bin/g++ -std=c++14 -Wall -Wextra -Werror tests/make_vorbis_fixtures.cpp -lvorbisenc -lvorbis -logg -o /tmp/shield-vorbis-fixtures-gen
+          /tmp/shield-vorbis-fixtures-gen /tmp/shield-vorbis-fixtures
+          /usr/bin/g++ -std=c++14 -Wall -Wextra -Werror tests/vorbis_check.cpp -lvorbisidec -logg -lz -o /tmp/shield-vorbis-check
+          /tmp/shield-vorbis-check /tmp/shield-vorbis-fixtures
 
       - name: Install Linux CIA packaging tools
         run: |
