@@ -33,7 +33,7 @@ static const size_t MAX_DEST_DIRS = 128;
 static const size_t MAX_SD_PATH_BYTES = 0x300;
 static const int MAX_THEME_DEPTH = 8;
 static const long MAX_OGG_BYTES = 64L*1024L*1024L;
-static const size_t MAX_PREVIEW_RAM_BYTES = 2u*1024u*1024u;
+static const size_t MAX_PREVIEW_RAM_BYTES = 8u*1024u*1024u;
 static const size_t AUDIO_SAMPLES = 8192;
 static const int AUDIO_BUFFERS = 6;
 

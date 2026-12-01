@@ -8,7 +8,7 @@ SHIELD Theme Music is an offline Old 3DS homebrew that finds `BGM.ogg` in Anemon
 - Reads ZIP archives in place and copies only the selected audio entry.
 - Shows the source theme name and whether it came from a ZIP or folder.
 - Previews OGG Vorbis audio on the console.
-- Preloads ZIP-contained OGG files up to 2 MiB in memory for a quicker preview start; larger files use the SD temporary-file fallback.
+- Preloads ZIP-contained OGG files up to 8 MiB in memory for a quicker preview start; larger files or failed memory allocations use the SD temporary-file fallback. Only the selected audio is allocated, and its memory is released when preview stops.
 - Lets you choose a destination folder. Folders containing MP3 files appear first to make SHIELD DJ destinations easier to find.
 - Names the copy after its theme by default. You can keep the generic `BGM.ogg` name instead.
 - Asks before replacing an existing file.
