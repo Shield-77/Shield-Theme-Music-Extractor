@@ -582,6 +582,7 @@ static void previewWorkerBody() {
         if(!link || link->channels!=previewChannels || link->rate!=previewRate) { previewFailure=2; previewPreparing=false; return; }
     }
     const ogg_int64_t total=ov_pcm_total(&oggFile,-1);
+    if(ov_pcm_seek(&oggFile,0)!=0) { previewFailure=2; previewPreparing=false; return; }
     previewDurationMs=total>0?framesToMs((u64)total,previewRate):0;
     ndspChnReset(0); ndspChnSetInterp(0,NDSP_INTERP_LINEAR);
     ndspChnSetRate(0,(float)info->rate);

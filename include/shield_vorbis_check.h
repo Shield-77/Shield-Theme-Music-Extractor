@@ -23,6 +23,7 @@ bool validate(FILE *f,Cancel cancelled,Progress progress) {
         if(!link || link->channels!=channels || link->rate!=rate) ok=false;
     }
     const ogg_int64_t expected=ok?ov_pcm_total(&check,-1):0;
+    if(ok && ov_pcm_seek(&check,0)!=0) ok=false;
     uint64_t frames=0;
     char *pcm=ok?(char*)malloc(8192):nullptr;
     if(!pcm || expected<=0) ok=false;
