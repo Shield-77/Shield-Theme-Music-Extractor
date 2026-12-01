@@ -8,7 +8,7 @@ SHIELD Theme Music is an offline Old 3DS homebrew that finds `BGM.ogg` in Anemon
 - Reads ZIP archives in place and copies only the selected audio entry.
 - Shows the source theme name and whether it came from a ZIP or folder.
 - Previews OGG Vorbis audio on the console.
-- Preloads ZIP-contained OGG files up to 8 MiB in memory for a quicker preview start; larger files use the SD temporary-file fallback.
+- Preloads ZIP-contained OGG files up to 2 MiB in memory for a quicker preview start; larger files use the SD temporary-file fallback.
 - Lets you choose a destination folder. Folders containing MP3 files appear first to make SHIELD DJ destinations easier to find.
 - Names the copy after its theme by default. You can keep the generic `BGM.ogg` name instead.
 - Asks before replacing an existing file.
@@ -53,9 +53,15 @@ The output remains an OGG Vorbis file, suitable for SHIELD DJ Lite and Standard.
 
 ## Build
 
-Requires devkitPro with the 3DS toolchain, Citro2D/Citro3D, `3ds-libarchive`, `3ds-libvorbisidec`, `3ds-libogg`, and their compression dependencies. From this directory, run `make` for a 3DSX or `make cia` for an installable CIA. The CIA build uses `makerom` and `bannertool`. On this development setup their default paths are `../FourthTube-main/resource/tools/`; override `MAKEROM_WIN` and `BANNERTOOL_WIN` if yours differ.
+Requires devkitPro with the 3DS toolchain, Citro2D/Citro3D, `3ds-libarchive`, `3ds-libvorbisidec`, `3ds-libogg`, and their compression dependencies. From this directory, run `make` for a 3DSX or `make cia` for an installable CIA. The CIA build uses `makerom` and `bannertool`. The tool names default to `makerom` and `bannertool` on PATH. Override `MAKEROM_WIN` and `BANNERTOOL_WIN` if necessary.
 
 The application code and original artwork are licensed under MIT; see [LICENSE](LICENSE). Third-party libraries retain their own licenses; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md) and `licenses/`.
 
 
 
+
+## v1.0.6 test branch
+
+Copies are staged in the destination directory, checked for size and complete Vorbis decoding, then installed. Existing files are backed up before replacement. The app refuses to write audio under `sdmc:/themes/`. A recovery journal in `sdmc:/3ds/ShieldThemeAudio/copy.pending` records interrupted replacements. If recovery is ambiguous, both files are kept; inspect the reported backup or journal before removing anything. FAT/SD power loss cannot be made fully atomic by an application.
+
+Copy and validation progress are separate; B requests cancellation before finalization. Destination scans and ZIP preview preparation are performed on worker threads. The source remains OGG Vorbis-only; BCSTM conversion is not included in this test build.

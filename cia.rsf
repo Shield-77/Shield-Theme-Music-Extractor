@@ -146,6 +146,7 @@ AccessControlInfo:
    - fs:USER
    - gsp::Gpu
    - hid:USER
+   - cfg:u
 SystemControlInfo:
   SaveDataSize: 0KB
   RemasterVersion: 0

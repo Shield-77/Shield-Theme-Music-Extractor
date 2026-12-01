@@ -29,11 +29,17 @@ jobs:
         run: |
           set -euxo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends curl unzip python3 ca-certificates
+          apt-get install -y --no-install-recommends curl unzip python3 ca-certificates g++
           dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-libarchive 3ds-libvorbisidec 3ds-libogg
           command -v curl
           command -v unzip
           "$DEVKITARM/bin/arm-none-eabi-g++" --version
+
+      - name: Host regression tests
+        run: |
+          set -euxo pipefail
+          /usr/bin/g++ -std=c++14 -Wall -Wextra -Werror tests/copy_safety.cpp -o /tmp/shield-copy-safety
+          /tmp/shield-copy-safety
 
       - name: Install Linux CIA packaging tools
         run: |

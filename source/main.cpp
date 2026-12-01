@@ -18,6 +18,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include "../include/shield_language_choice.h"
+#include "../include/shield_copy_safety.h"
 
 static const char *THEMES_DIR = "sdmc:/themes";
 static const char *APP_DIR = "sdmc:/3ds/ShieldThemeAudio";
@@ -54,7 +55,12 @@ static bool scanRootMissing = false;
 static bool loadingVisible = false;
 static bool showGuideAfterScan = false;
 static u64 scanStartedAt = 0;
-static std::vector<DestDir> destDirs;
+static std::vector<DestDir> destDirs, destScanResults;
+static Thread destScanThread=nullptr;
+static std::atomic<bool> destScanDone{false}, destScanCancel{false};
+static bool destScanBusy=false, destScanFailed=false, destScanTruncated=false;
+static std::string destScanPath;
+static size_t destFirstVisible=0;
 static size_t selected = 0, destSelected = 0, firstVisible = 0;
 static bool selectingDestination = false;
 static bool choosingFilename = false, confirmOverwrite = false;
@@ -73,7 +79,7 @@ static bool bottomTextContext = false;
 static OggVorbis_File oggFile;
 static PreviewMemorySource previewMemorySource = {nullptr,0,0};
 static bool oggOpen = false, previewing = false, previewFromTemp = false;
-static std::atomic<bool> previewPreparing{false};
+static std::atomic<bool> previewPreparing{false}, previewThreadDone{false};
 static Track previewTrack;
 static std::string previewTempPath;
 static std::atomic<unsigned> previewFailure{0};
@@ -96,12 +102,14 @@ static bool languagePromptAfterScan = false;
 static bool running = true;
 static Thread copyWorkerThread = nullptr;
 static std::atomic<bool> copyCancelled{false}, copyFinished{false};
-static std::atomic<unsigned> copyPercent{0};
+static std::atomic<unsigned> copyPercent{0}, copyPhase{0}; // 0 copy, 1 validate, 2 install
 static bool copyBusy = false, copyAllowOverwrite = false;
 static CopyResultState workerResult = COPY_RESULT_NONE;
 static std::string workerDetail;
 static Track copyTrack;
 static std::string copyOutput;
+static std::string recoveryNotice, recoveryPath;
+static const char *COPY_JOURNAL="sdmc:/3ds/ShieldThemeAudio/copy.pending";
 
 #define RGBA(r,g,b) ((u32)(r) | ((u32)(g) << 8) | ((u32)(b) << 16) | 0xff000000u)
 static const u32 C_BG=RGBA(5,13,25), C_PANEL=RGBA(10,24,42), C_PANEL2=RGBA(16,39,62);
@@ -182,6 +190,10 @@ static std::string translateUiText(const std::string &s) {
         {"Impossible d'ouvrir ce dossier SD.","Cannot open SD folder."}, {"Liste limitée pour accélérer l'exploration.","Folder list limit reached."},
         {"Ce dossier n'est plus accessible.","This folder is no longer accessible."}, {"Copie non terminée.","Copy incomplete."},
         {"Espace libre insuffisant sur la carte SD.","Not enough free space on the SD card."},
+        {"Les thèmes originaux sont protégés.","Original themes are protected."}, {"Journal de sauvegarde indisponible.","Recovery journal unavailable."},
+        {"Journal illisible; aucune modification.","Unreadable journal; no changes made."}, {"Restauration impossible; sauvegarde conservée.","Restore failed; backup preserved."},
+        {"Ancien fichier restauré après interruption.","Original restored after interruption."}, {"Deux fichiers conservés; vérifier la sauvegarde.","Both files kept; check backup."},
+        {"Copie interrompue; destination conservée.","Interrupted copy; destination preserved."}, {"Récupération incertaine; fichiers conservés.","Uncertain recovery; files preserved."},
         {"Destination occupée ou non valide.","Destination exists or is invalid."}, {"Copie réussie; sauvegarde .bak conservée.","Copy succeeded; .bak retained."},
         {"Restauration impossible; ancienne copie conservée en .bak.","Restore failed; original retained as .bak."},
         {"Copie annulée.","Copy cancelled."}, {"Le fichier est prêt dans le dossier indiqué.","File ready in selected folder."},
@@ -266,6 +278,7 @@ static long previewMemoryTell(void *datasource) {
 }
 static ov_callbacks previewMemoryCallbacks={previewMemoryRead,previewMemorySeek,previewMemoryClose,previewMemoryTell};
 static void stopPreview();
+static void requestPreviewStop() { if(previewWorkerThread) previewStopRequested=true; }
 static std::string siblingTemp(const std::string &dest,const char *suffix);
 static FILE *openExclusive(const std::string &path);
 static bool zipFindBgm(const std::string &zip,std::string &entry,u64 &fileSize) {
@@ -365,9 +378,10 @@ static void scanThemeFolder(const std::string &folder,int depth,std::vector<Trac
         if(it->d_name[0]=='.') continue;
         scanEntriesVisited++;
         std::string p=joinPath(folder,it->d_name);
+        if(p.size()>MAX_SD_PATH_BYTES) { scanTruncated=true; continue; }
         if(isDir(p)) {
             std::string bgm=joinPath(p,"BGM.ogg"); struct stat st;
-            if(stat(bgm.c_str(),&st)==0 && S_ISREG(st.st_mode) && st.st_size>0) found.push_back({themeTitle(it->d_name),bgm,"",(u64)st.st_size,false});
+            if(bgm.size()<=MAX_SD_PATH_BYTES && stat(bgm.c_str(),&st)==0 && S_ISREG(st.st_mode) && st.st_size>0) found.push_back({themeTitle(it->d_name),bgm,"",(u64)st.st_size,false});
             scanThemeFolder(p,depth+1,found);
         } else if(endsWithI(it->d_name,".zip")) {
             std::string entry; u64 fileSize=0;
@@ -395,7 +409,7 @@ static void scanWorker(void *) {
 }
 static void beginThemeScan(bool guideAfter=false) {
     if(scanWorkerThread) return;
-    stopPreview();
+    requestPreviewStop();
     scanResults.clear(); scanEntriesVisited=0; scanRootMissing=false; scanFinished=false; scanCancelled=false; scanTruncated=false;
     showGuideAfterScan=guideAfter; loadingVisible=true; scanStartedAt=osGetTime();
     scanWorkerThread=threadCreate(scanWorker,NULL,64*1024,0x3F,-2,false);
@@ -433,7 +447,7 @@ static void stopPreview() {
         threadFree(previewWorkerThread);
         previewWorkerThread=nullptr;
     }
-    if(ndspInitialized) { ndspChnWaveBufClear(0); ndspChnReset(0); }
+    if(ndspInitialized && (previewing || oggOpen)) { ndspChnWaveBufClear(0); ndspChnReset(0); }
     memset(audioWaves,0,sizeof(audioWaves));
     if(oggOpen) { ov_clear(&oggFile); oggOpen=false; }
     if(previewMemorySource.data) free(previewMemorySource.data);
@@ -441,7 +455,7 @@ static void stopPreview() {
     previewing=false; previewPreparing=false; previewFailure=0; previewEof=false; previewDecodeError=false;
     if(previewFromTemp) { remove(previewTempPath.c_str()); previewFromTemp=false; }
     previewTempPath.clear();
-    previewPositionMs=0; previewDurationMs=0; previewDrained=false;
+    previewPositionMs=0; previewDurationMs=0; previewDrained=false; previewThreadDone=false;
 }
 
 static size_t decodePreviewBuffer(s16 *output, bool *reachedEof) {
@@ -474,7 +488,9 @@ static size_t decodePreviewBuffer(s16 *output, bool *reachedEof) {
 
 static u32 framesToMs(u64 frames,long rate) {
     if(rate<=0) return 0;
-    return (u32)std::min<u64>(0xffffffffULL,frames*1000/(u64)rate);
+    const u64 seconds=frames/(u64)rate;
+    if(seconds>0xffffffffULL/1000) return 0xffffffffu;
+    return (u32)std::min<u64>(0xffffffffULL,seconds*1000+(frames%(u64)rate)*1000/(u64)rate);
 }
 static void decodePreviewLoop() {
     u64 bufferStart[AUDIO_BUFFERS]={0};
@@ -530,7 +546,7 @@ static void decodePreviewLoop() {
     }
 }
 
-static void previewWorker(void *) {
+static void previewWorkerBody() {
     const Track &t=previewTrack;
     bool opened=false;
     if(t.zipped && loadZipEntryForPreview(t)) {
@@ -550,6 +566,10 @@ static void previewWorker(void *) {
         previewFailure=2; previewPreparing=false; return;
     }
     previewChannels=info->channels; previewRate=info->rate;
+    for(long i=0;i<ov_streams(&oggFile);i++) {
+        vorbis_info *link=ov_info(&oggFile,(int)i);
+        if(!link || link->channels!=previewChannels || link->rate!=previewRate) { previewFailure=2; previewPreparing=false; return; }
+    }
     const ogg_int64_t total=ov_pcm_total(&oggFile,-1);
     previewDurationMs=total>0?framesToMs((u64)total,previewRate):0;
     ndspChnReset(0); ndspChnSetInterp(0,NDSP_INTERP_LINEAR);
@@ -559,7 +579,9 @@ static void previewWorker(void *) {
     previewPreparing=false;
     decodePreviewLoop();
 }
+static void previewWorker(void *) { previewWorkerBody(); previewThreadDone=true; }
 static bool startPreview(const Track &t) {
+    if(previewWorkerThread) { requestPreviewStop(); return false; }
     stopPreview();
     if(!audioReady) { setToast("Audio de la 3DS indisponible."); return false; }
     previewTrack=t;
@@ -572,19 +594,22 @@ static bool startPreview(const Track &t) {
     return true;
 }
 static void pumpPreview() {
-    if(!previewing || previewPreparing.load()) return;
-    unsigned failure=previewFailure.load();
-    if(failure) { stopPreview(); setToast(failure==1?"Impossible d'ouvrir ce BGM.ogg.":"Format OGG non pris en charge."); return; }
-    if(!oggOpen) return;
-    if(previewDecodeError) {
-        stopPreview(); setToast("Erreur de décodage OGG ou flux chaîné incompatible."); return;
-    }
-    if(previewDrained.load()) { stopPreview(); setToast("Fin de l'écoute."); }
+    if(!previewWorkerThread || !previewThreadDone.load()) return;
+    const bool cancelled=previewStopRequested.load();
+    const unsigned failure=previewFailure.load();
+    const bool decodeError=previewDecodeError.load(), drained=previewDrained.load();
+    stopPreview(); // join only after the worker has published completion
+    if(cancelled) return;
+    if(failure) setToast(failure==1?"Impossible d'ouvrir ce BGM.ogg.":"Format OGG non pris en charge.");
+    else if(decodeError) setToast("Erreur de décodage OGG ou flux chaîné incompatible.");
+    else if(drained) setToast("Fin de l'écoute.");
 }
 
 // Stage data beside the destination; never open the existing destination for writing.
-static bool pathExists(const std::string &p) {
-    struct stat st; return stat(p.c_str(),&st)==0;
+static shieldcopy::State pathState(const std::string &p) {
+    struct stat st;
+    if(stat(p.c_str(),&st)==0) return S_ISREG(st.st_mode)?shieldcopy::State::Regular:shieldcopy::State::Other;
+    return errno==ENOENT?shieldcopy::State::Missing:shieldcopy::State::Error;
 }
 static FILE *openExclusive(const std::string &p) {
     int fd=open(p.c_str(),O_WRONLY|O_CREAT|O_EXCL,0666);
@@ -600,9 +625,50 @@ static std::string siblingTemp(const std::string &dest,const char *suffix) {
     for(unsigned i=0;i<64;i++) {
         char name[64]; snprintf(name,sizeof(name),"SHIELD-%llx-%u.%s",(unsigned long long)osGetTime(),i,suffix);
         auto p=dir+name;
-        if(p.size()<=MAX_SD_PATH_BYTES && !pathExists(p)) return p;
+        if(p.size()<=MAX_SD_PATH_BYTES && pathState(p)==shieldcopy::State::Missing) return p;
     }
     return "";
+}
+static bool writeJournal(const shieldcopy::Record &record) {
+    if(!shieldcopy::validRecord(record)) return false;
+    FILE *f=openExclusive(COPY_JOURNAL); if(!f) return false;
+    bool ok=fprintf(f,"SHIELD-COPY-1\n%s\n%s\n%s\n",record.dest.c_str(),record.temp.c_str(),record.backup.c_str())>0;
+    if(fflush(f)!=0) ok=false;
+    if(fclose(f)!=0) ok=false;
+    if(!ok) remove(COPY_JOURNAL);
+    return ok;
+}
+static bool readJournal(shieldcopy::Record &record) {
+    FILE *f=fopen(COPY_JOURNAL,"rb"); if(!f) return false;
+    char line[MAX_SD_PATH_BYTES+2];
+    auto readLine=[&](std::string &out) {
+        if(!fgets(line,sizeof(line),f)) return false;
+        size_t n=strlen(line);
+        if(!n || line[n-1]!='\n') return false;
+        out.assign(line,n-1); return true;
+    };
+    std::string magic;
+    bool ok=readLine(magic) && magic=="SHIELD-COPY-1" && readLine(record.dest) && readLine(record.temp) && readLine(record.backup) && fgetc(f)==EOF && !ferror(f);
+    fclose(f); return ok && shieldcopy::validRecord(record);
+}
+static void recoverCopy() {
+    if(pathState(COPY_JOURNAL)==shieldcopy::State::Missing) return;
+    shieldcopy::Record record;
+    if(!readJournal(record)) { recoveryNotice="Journal illisible; aucune modification."; recoveryPath=COPY_JOURNAL; return; }
+    recoveryPath=record.dest;
+    const auto action=shieldcopy::recovery(pathState(record.dest),pathState(record.backup));
+    if(action==shieldcopy::Recovery::Restore) {
+        if(rename(record.backup.c_str(),record.dest.c_str())!=0) { recoveryNotice="Restauration impossible; sauvegarde conservée."; recoveryPath=record.backup; return; }
+        recoveryNotice="Ancien fichier restauré après interruption.";
+    } else if(action==shieldcopy::Recovery::KeepBoth) {
+        recoveryNotice="Deux fichiers conservés; vérifier la sauvegarde.";
+        recoveryPath=record.backup;
+    } else if(action==shieldcopy::Recovery::Clear) {
+        recoveryNotice="Copie interrompue; destination conservée.";
+    } else { recoveryNotice="Récupération incertaine; fichiers conservés."; recoveryPath=COPY_JOURNAL; return; }
+    // Never delete an original or backup during recovery. Remove only our staged temporary.
+    if(pathState(record.temp)==shieldcopy::State::Regular) remove(record.temp.c_str());
+    if(remove(COPY_JOURNAL)!=0) recoveryNotice+=" Journal conservé.";
 }
 static void reportCopyProgress(u64 written,u64 expected) {
     if(expected) copyPercent.store((unsigned)std::min<u64>(99,written*100/expected));
@@ -668,6 +734,7 @@ static bool validateStaged(const std::string &p,u64 expected) {
     u64 frames=0;
     char *pcm=ok?(char*)malloc(8192):nullptr;
     if(!pcm || expectedFrames<=0) ok=false;
+    copyPhase=1; copyPercent=0;
     while(ok && !copyCancelled.load()) {
         int stream=0;
         long n=ov_read(&check,pcm,8192,&stream);
@@ -677,6 +744,7 @@ static bool validateStaged(const std::string &p,u64 expected) {
         if(!current || current->channels!=channels || current->rate!=rate || n%(channels*2)!=0) { ok=false; break; }
         frames+=(u64)n/(channels*2);
         if(frames>(u64)expectedFrames) { ok=false; break; }
+        reportCopyProgress(frames,(u64)expectedFrames);
     }
     free(pcm); ov_clear(&check);
     return ok && !copyCancelled.load() && frames==(u64)expectedFrames;
@@ -684,6 +752,7 @@ static bool validateStaged(const std::string &p,u64 expected) {
 static void copyWorker(void *) {
     workerResult=COPY_RESULT_FAILED;
     workerDetail="Copie non terminée.";
+    if(!shieldcopy::allowedOutput(copyOutput)) { workerDetail="Les thèmes originaux sont protégés."; copyFinished=true; return; }
     FS_ArchiveResource resource;
     if(R_SUCCEEDED(FSUSER_GetSdmcArchiveResource(&resource)) && (u64)resource.freeClusters*resource.clusterSize<copyTrack.size) {
         workerDetail="Espace libre insuffisant sur la carte SD.";
@@ -698,22 +767,28 @@ static void copyWorker(void *) {
             if(fclose(out)!=0) ok=false;
             if(ok && !copyCancelled.load()) ok=validateStaged(temp,written);
             if(ok && !copyCancelled.load()) {
-                struct stat st;
-                const bool existing=stat(copyOutput.c_str(),&st)==0;
-                if(existing && (!copyAllowOverwrite || !S_ISREG(st.st_mode))) {
+                copyPhase=2; copyPercent=99;
+                const auto state=pathState(copyOutput);
+                const bool existing=state==shieldcopy::State::Regular;
+                if((state!=shieldcopy::State::Missing && !existing) || (existing && !copyAllowOverwrite)) {
                     workerDetail="Destination occupée ou non valide.";
                 } else if(!existing) {
                     if(rename(temp.c_str(),copyOutput.c_str())==0) workerResult=COPY_RESULT_SUCCESS;
                 } else {
                     // Preserve the old file under a unique sibling name until the new file is installed.
                     const std::string backup=siblingTemp(copyOutput,"bak");
-                    if(!backup.empty() && rename(copyOutput.c_str(),backup.c_str())==0) {
-                        if(rename(temp.c_str(),copyOutput.c_str())==0) {
-                            workerResult=COPY_RESULT_SUCCESS;
-                            if(remove(backup.c_str())!=0) workerDetail="Copie réussie; sauvegarde .bak conservée.";
-                        } else if(rename(backup.c_str(),copyOutput.c_str())!=0) {
-                            workerDetail="Restauration impossible; ancienne copie conservée en .bak.";
-                        }
+                    if(backup.empty() || !writeJournal({copyOutput,temp,backup})) {
+                        workerDetail="Journal de sauvegarde indisponible.";
+                    } else if(rename(copyOutput.c_str(),backup.c_str())!=0) {
+                        remove(COPY_JOURNAL);
+                    } else if(rename(temp.c_str(),copyOutput.c_str())==0) {
+                        workerResult=COPY_RESULT_SUCCESS;
+                        if(remove(backup.c_str())!=0) workerDetail="Copie réussie; sauvegarde .bak conservée.";
+                        else remove(COPY_JOURNAL);
+                    } else if(rename(backup.c_str(),copyOutput.c_str())==0) {
+                        remove(COPY_JOURNAL);
+                    } else {
+                        workerDetail="Restauration impossible; ancienne copie conservée en .bak.";
                     }
                 }
             }
@@ -747,7 +822,7 @@ static std::string safeFilename(std::string s) {
 static bool folderHasMp3(const std::string &path) {
     DIR *d=opendir(path.c_str()); if(!d) return false;
     struct dirent *it; bool found=false; unsigned examined=0;
-    while((it=readdir(d)) && examined++<256) {
+    while(!destScanCancel.load() && (it=readdir(d)) && examined++<256) {
         if(endsWithI(it->d_name,".mp3")) {
             struct stat st; const auto p=joinPath(path,it->d_name);
             if(stat(p.c_str(),&st)==0 && S_ISREG(st.st_mode)) { found=true; break; }
@@ -755,25 +830,46 @@ static bool folderHasMp3(const std::string &path) {
     }
     closedir(d); return found;
 }
-static void readDestDirs() {
-    destDirs.clear(); DIR *d=opendir(destPath.c_str());
-    if(!d) { destSelected=0; setToast("Impossible d'ouvrir ce dossier SD."); return; }
-    struct dirent *it; unsigned examined=0; bool truncated=false;
-    while((it=readdir(d))) {
-        if(examined++>=512) { truncated=true; break; }
-        if(it->d_name[0]=='.') continue;
-        std::string p=joinPath(destPath,it->d_name);
-        if(p.size()>MAX_SD_PATH_BYTES) continue;
-        if(isDir(p)) {
-            if(destDirs.size()>=MAX_DEST_DIRS) { truncated=true; continue; }
-            destDirs.push_back({it->d_name,p,folderHasMp3(p)});
+static void destScanWorker(void *) {
+    std::vector<DestDir> result;
+    DIR *d=opendir(destScanPath.c_str());
+    destScanFailed=!d;
+    if(d) {
+        struct dirent *it; unsigned examined=0;
+        while(!destScanCancel.load() && (it=readdir(d))) {
+            if(examined++>=512) { destScanTruncated=true; break; }
+            if(it->d_name[0]=='.') continue;
+            std::string p=joinPath(destScanPath,it->d_name);
+            if(p.size()>MAX_SD_PATH_BYTES) { destScanTruncated=true; continue; }
+            if(isDir(p)) {
+                if(result.size()>=MAX_DEST_DIRS) { destScanTruncated=true; continue; }
+                result.push_back({it->d_name,p,folderHasMp3(p)});
+            }
         }
+        closedir(d);
+        std::sort(result.begin(),result.end(),[](const DestDir&a,const DestDir&b){if(a.hasMp3!=b.hasMp3)return a.hasMp3>b.hasMp3;return strcasecmp(a.name.c_str(),b.name.c_str())<0;});
     }
-    closedir(d);
-    std::sort(destDirs.begin(),destDirs.end(),[](const DestDir&a,const DestDir&b){if(a.hasMp3!=b.hasMp3)return a.hasMp3>b.hasMp3;return strcasecmp(a.name.c_str(),b.name.c_str())<0;});
-    destSelected=0;
-    if(truncated) setToast("Liste limitée pour accélérer l'exploration.");
+    destScanResults.swap(result);
+    destScanDone=true;
 }
+static void readDestDirs() {
+    if(destScanThread) return;
+    destDirs.clear(); destSelected=0; destFirstVisible=0;
+    destScanPath=destPath; destScanFailed=false; destScanTruncated=false;
+    destScanCancel=false; destScanDone=false; destScanBusy=true;
+    destScanThread=threadCreate(destScanWorker,nullptr,64*1024,0x3F,-2,false);
+    if(!destScanThread) { destScanBusy=false; setToast("Impossible d'ouvrir ce dossier SD."); }
+}
+static void pumpDestScan() {
+    if(!destScanThread || !destScanDone.load()) return;
+    threadJoin(destScanThread,U64_MAX); threadFree(destScanThread); destScanThread=nullptr;
+    destScanBusy=false;
+    if(destScanCancel.load()) { destScanResults.clear(); return; }
+    destDirs.swap(destScanResults); std::vector<DestDir>().swap(destScanResults);
+    if(destScanFailed) setToast("Impossible d'ouvrir ce dossier SD.");
+    else if(destScanTruncated) setToast("Liste limitée pour accélérer l'exploration.");
+}
+
 static std::string parentPath(const std::string &path) {
     if(path=="sdmc:/" || path=="sdmc:") return "sdmc:/";
     size_t end=path.size(); while(end>6 && path[end-1]=='/') end--;
@@ -781,7 +877,7 @@ static std::string parentPath(const std::string &path) {
     if(slash==std::string::npos || slash<=5) return "sdmc:/";
     return path.substr(0,slash);
 }
-static void enterDestination() { selectingDestination=true; choosingFilename=false; confirmOverwrite=false; firstVisible=0; destPath="sdmc:/"; readDestDirs(); }
+static void enterDestination() { requestPreviewStop(); selectingDestination=true; choosingFilename=false; confirmOverwrite=false; destPath="sdmc:/"; readDestDirs(); }
 static void chooseDestination() {
     if(!isDir(destPath)) { setToast("Ce dossier n'est plus accessible."); return; }
     selectingDestination=false; choosingFilename=true;
@@ -795,9 +891,10 @@ static void showCopyResult(CopyResultState result,const char *detail) {
     toast.clear(); toastUntil=0;
 }
 static void launchCopy(bool overwrite) {
-    stopPreview();
+    requestPreviewStop();
+    if(selected>=tracks.size()) return;
     copyTrack=tracks[selected]; copyOutput=pendingOutputPath;
-    copyAllowOverwrite=overwrite; copyCancelled=false; copyFinished=false; copyPercent=0;
+    copyAllowOverwrite=overwrite; copyCancelled=false; copyFinished=false; copyPercent=0; copyPhase=0;
     copyBusy=true; selectingDestination=false; choosingFilename=false; confirmOverwrite=false;
     copyWorkerThread=threadCreate(copyWorker,nullptr,64*1024,0x3F,-2,false);
     if(!copyWorkerThread) {
@@ -811,9 +908,10 @@ static void finishCopy() {
 }
 static void beginCopy(bool useThemeName) {
     if(selected>=tracks.size()) return;
-    if(!isDir(destPath)) { showCopyResult(COPY_RESULT_FAILED,"Ce dossier n'est plus accessible."); return; }
     std::string filename=useThemeName?safeFilename(tracks[selected].title)+".ogg":"BGM.ogg";
     pendingOutputPath=joinPath(destPath,filename);
+    if(!isDir(destPath)) { showCopyResult(COPY_RESULT_FAILED,"Ce dossier n'est plus accessible."); return; }
+    if(!shieldcopy::allowedOutput(pendingOutputPath)) { showCopyResult(COPY_RESULT_FAILED,"Les thèmes originaux sont protégés."); return; }
     if(filename.size()>255 || pendingOutputPath.size()>MAX_SD_PATH_BYTES) {
         showCopyResult(COPY_RESULT_FAILED,"Nom ou chemin trop long pour la carte SD."); return;
     }
@@ -821,7 +919,9 @@ static void beginCopy(bool useThemeName) {
         showCopyResult(COPY_RESULT_CANCELLED,"La source est déjà dans ce dossier. Rien n'a été copié.");
         return;
     }
-    if(access(pendingOutputPath.c_str(),F_OK)==0) { confirmOverwrite=true; choosingFilename=false; return; }
+    const auto state=pathState(pendingOutputPath);
+    if(state==shieldcopy::State::Regular) { confirmOverwrite=true; choosingFilename=false; return; }
+    if(state!=shieldcopy::State::Missing) { showCopyResult(COPY_RESULT_FAILED,"Destination occupée ou non valide."); return; }
     launchCopy(false);
 }
 static void overwriteCopy() { launchCopy(true); }
@@ -869,10 +969,10 @@ static void drawTopScreen() {
         else snprintf(sizeText,sizeof(sizeText),"%llu KB",(unsigned long long)((t.size+1023u)/1024u));
         drawText("Taille :",105,145,0.30f,C_CYAN); drawText(sizeText,150,143,0.34f,C_WHITE);
         drawText("État :",105,167,0.30f,C_CYAN);
-        drawText(previewPreparing.load()?(uiLanguage.french?"Préparation...":"Preparing..."):(previewing?"En lecture":"Prête à copier"),150,165,0.34f,previewing?C_GREEN:C_WHITE);
+        drawText(previewing && previewStopRequested.load()?(uiLanguage.french?"Arrêt...":"Stopping..."):(previewPreparing.load()?(uiLanguage.french?"Préparation...":"Preparing..."):(previewing?"En lecture":"Prête à copier")),150,165,0.34f,previewing?C_GREEN:C_WHITE);
         // Reuse the existing separator strip; retain the Y command position.
         const u32 duration=previewDurationMs.load(), position=previewPositionMs.load();
-        if(previewing && !previewPreparing.load() && duration) {
+        if(previewing && !previewStopRequested.load() && !previewPreparing.load() && duration) {
             rect(29,192,336,4,C_EDGE);
             rect(29,192,336.0f*(float)std::min(position,duration)/(float)duration,4,C_CYAN);
             char timing[32];
@@ -927,9 +1027,10 @@ static void drawDestBottom() {
     rect(10,36,currentSelected?3:1,29,currentSelected?C_CYAN:C_EDGE);
     std::string currentLabel=(uiLanguage.french?"DOSSIER ACTUEL : ":"CURRENT FOLDER: ")+(destPath=="sdmc:/"?std::string(uiLanguage.french?"CARTE SD":"SD CARD"):leafName(destPath));
     drawText(fitText(currentLabel,31),20,41,0.31f,currentSelected?C_BG:C_WHITE);
+    if(destScanBusy) drawText(uiLanguage.french?"Recherche des dossiers...":"Scanning folders...",20,82,0.34f,C_CYAN);
     const int rows=4;
     for(int row=0;row<rows;row++) {
-        size_t i=firstVisible+(size_t)row; if(i>=destDirs.size()) break;
+        size_t i=destFirstVisible+(size_t)row; if(i>=destDirs.size()) break;
         float y=69+row*31.0f;
         bool isSelected=destSelected==i+1;
         rect(10,y,300,27,isSelected?C_PANEL2:C_PANEL);
@@ -1076,15 +1177,17 @@ static void drawCopyProgress() {
     C2D_TargetClear(topTarget,C_BG); C2D_SceneBegin(topTarget);
     drawHeader("THEME MUSIC","EXTRACTOR");
     rect(16,52,368,174,C_PANEL);
-    drawText(uiLanguage.french?"COPIE EN COURS":"COPYING",31,69,0.45f,C_CYAN);
+    const unsigned phase=copyPhase.load();
+    const unsigned percent=copyPercent.load();
+    drawText(phase==1?(uiLanguage.french?"VÉRIFICATION AUDIO":"VERIFYING AUDIO"):(phase==2?(uiLanguage.french?"FINALISATION":"FINALIZING"):(uiLanguage.french?"COPIE EN COURS":"COPYING")),31,69,0.45f,C_CYAN);
     drawText(fitText(leafName(copyOutput),36),31,105,0.40f,C_WHITE);
     rect(31,157,338,12,C_EDGE);
-    rect(31,157,338.0f*copyPercent.load()/100.0f,12,C_CYAN);
-    drawText(std::to_string(copyPercent.load())+"%",31,178,0.35f,C_WHITE);
+    rect(31,157,338.0f*percent/100.0f,12,C_CYAN);
+    drawText(std::to_string(percent)+"%",31,178,0.35f,C_WHITE);
     topTextContext=false; bottomTextContext=true;
     C2D_TargetClear(bottomTarget,C_BG); C2D_SceneBegin(bottomTarget);
     rect(10,22,300,190,C_PANEL);
-    drawText(uiLanguage.french?"B : annuler":"B: cancel",24,85,0.40f,C_WHITE);
+    drawText(phase==2?(uiLanguage.french?"Finalisation en cours":"Finishing copy"):(copyCancelled.load()?(uiLanguage.french?"Annulation...":"Cancelling..."):(uiLanguage.french?"B : annuler":"B: cancel")),24,85,0.40f,C_WHITE);
     drawText(uiLanguage.french?"Copie temporaire sécurisée":"Staged file copy",24,130,0.32f,C_MUTED);
     bottomTextContext=false;
 }
@@ -1101,7 +1204,10 @@ static void drawAll() {
 }
 
 static void finishGuide() {
-    guideVisible=false; guideSeen=true; FILE *f=fopen(GUIDE_MARKER,"wb"); if(f){fputc(1,f);fclose(f);}
+    guideVisible=false; FILE *f=fopen(GUIDE_MARKER,"wb"); bool ok=false;
+    if(f) { ok=fputc(1,f)!=EOF; if(fclose(f)!=0) ok=false; }
+    guideSeen=ok;
+    if(!ok) setToast(uiLanguage.french?"Guide non sauvegardé.":"Guide preference not saved.");
 }
 static void handleGuide(u32 keys) {
     if(keys&KEY_A) { if(guidePage<2) guidePage++; else finishGuide(); }
@@ -1110,14 +1216,15 @@ static void handleGuide(u32 keys) {
 static void handleLanguagePrompt(u32 keys) {
     if(keys&KEY_B) shield_language_choice_toggle(&uiLanguage);
     if(keys&KEY_A) {
-        shield_language_choice_accept(&uiLanguage);
+        uiLanguage.needs_confirmation=false;
+        if(!shield_language_choice_save(&uiLanguage)) setToast(uiLanguage.french?"Langue non sauvegardée.":"Language preference not saved.",5000);
         languagePromptVisible=false;
         if(showGuideAfterScan) { guideVisible=true; guidePage=0; showGuideAfterScan=false; }
     }
 }
 static void handleMain(u32 keys) {
     if(copyResult!=COPY_RESULT_NONE) {
-        if(keys&(KEY_A|KEY_B)) { copyResult=COPY_RESULT_NONE; firstVisible=selected>=4?selected-4:0; }
+        if(keys&(KEY_A|KEY_B)) copyResult=COPY_RESULT_NONE;
         return;
     }
     if(confirmOverwrite) {
@@ -1128,36 +1235,37 @@ static void handleMain(u32 keys) {
     if(choosingFilename) {
         if(keys&KEY_A) beginCopy(true);
         else if(keys&KEY_X) beginCopy(false);
-        else if(keys&KEY_B) { choosingFilename=false; selectingDestination=true; }
+        else if(keys&KEY_B) { choosingFilename=false; selectingDestination=true; readDestDirs(); }
         return;
     }
     if(selectingDestination) {
+        if(destScanBusy) { if(keys&KEY_B) destScanCancel=true; return; }
         if(keys&KEY_B) {
-            if(destPath=="sdmc:/") { selectingDestination=false; firstVisible=selected>=4?selected-4:0; }
-            else { destPath=parentPath(destPath); readDestDirs(); firstVisible=0; }
+            if(destPath=="sdmc:/") { selectingDestination=false; }
+            else { destPath=parentPath(destPath); readDestDirs(); }
             return;
         }
         if(keys&KEY_UP) {
             if(destSelected>0) destSelected--;
-            if(destSelected>0 && destSelected-1<firstVisible) firstVisible=destSelected-1;
+            if(destSelected==0) destFirstVisible=0;
+            else if(destSelected-1<destFirstVisible) destFirstVisible=destSelected-1;
             return;
         }
         if(keys&KEY_DOWN) {
             if(destSelected<destDirs.size()) destSelected++;
-            if(destSelected>0 && destSelected-1>=firstVisible+4) firstVisible=destSelected-4;
+            if(destSelected>0 && destSelected-1>=destFirstVisible+4) destFirstVisible=destSelected-4;
             return;
         }
-        if(destSelected>0 && destSelected-1<firstVisible) firstVisible=destSelected-1;
-        if(destSelected>0 && destSelected-1>=firstVisible+4) firstVisible=destSelected-4;
+        if(destSelected>0 && destSelected-1<destFirstVisible) destFirstVisible=destSelected-1;
+        if(destSelected>0 && destSelected-1>=destFirstVisible+4) destFirstVisible=destSelected-4;
         if((keys&KEY_A) && destSelected>0 && destSelected-1<destDirs.size()) {
-            destPath=destDirs[destSelected-1].path; readDestDirs(); firstVisible=0; return;
+            destPath=destDirs[destSelected-1].path; readDestDirs(); return;
         }
         if(keys&KEY_X) {
             if(destSelected>0 && destSelected-1<destDirs.size()) {
                 const std::string candidate=destDirs[destSelected-1].path;
                 if(!isDir(candidate)) { setToast("Ce dossier n'est plus accessible."); return; }
                 destPath=candidate;
-                readDestDirs(); firstVisible=0;
             }
             chooseDestination(); return;
         }
@@ -1167,16 +1275,16 @@ static void handleMain(u32 keys) {
         touchPosition touch; hidTouchRead(&touch);
         if(touch.py>=33 && touch.py<168 && touch.px>=12 && touch.px<288) {
             size_t row=(touch.py-33)/27, i=firstVisible+row;
-            if(i<tracks.size() && i!=selected) { if(previewing) stopPreview(); selected=i; }
+            if(i<tracks.size() && i!=selected) { requestPreviewStop(); selected=i; }
         } else if(touch.py>=172 && touch.py<202 && tracks.size()>selected) {
             if((touch.px>=17 && touch.px<153) || (touch.px>=167 && touch.px<303)) { enterDestination(); return; }
         }
     }
     if(keys&KEY_X) { beginThemeScan(false); return; }
-    if(keys&KEY_UP && selected>0) { selected--; if(previewing) stopPreview(); }
-    if(keys&KEY_DOWN && selected+1<tracks.size()) { selected++; if(previewing) stopPreview(); }
-    if(keys&KEY_B) stopPreview();
-    if((keys&KEY_Y) && selected<tracks.size()) { if(previewing) stopPreview(); else startPreview(tracks[selected]); }
+    if(keys&KEY_UP && selected>0) { selected--; requestPreviewStop(); }
+    if(keys&KEY_DOWN && selected+1<tracks.size()) { selected++; requestPreviewStop(); }
+    if(keys&KEY_B) { requestPreviewStop(); return; }
+    if((keys&KEY_Y) && selected<tracks.size()) { if(previewing) requestPreviewStop(); else startPreview(tracks[selected]); }
     if((keys&KEY_A) && selected<tracks.size()) enterDestination();
 }
 int main() {
@@ -1206,19 +1314,31 @@ int main() {
     if(cfguReady) cfguExit();
     showGuideAfterScan=!guideSeen || review || forceLanguageSelection;
     languagePromptAfterScan=forceLanguageSelection || uiLanguage.needs_confirmation;
+    recoverCopy();
     beginThemeScan(showGuideAfterScan);
+    u64 lastFrame=0;
     while(aptMainLoop() && running) {
         hidScanInput(); u32 keys=hidKeysDown() | (hidKeysDownRepeat() & (KEY_UP|KEY_DOWN));
-        if(copyBusy) { if(keys&KEY_B) copyCancelled=true; finishCopy(); }
-        else if(loadingVisible) { if(keys&KEY_START) running=false; else finishThemeScan(); }
+        if(copyBusy) { if((keys&(KEY_B|KEY_START)) && copyPhase.load()!=2) copyCancelled=true; finishCopy(); }
+        else if(keys&KEY_START) running=false;
+        else if(loadingVisible) finishThemeScan();
         else if(languagePromptVisible) handleLanguagePrompt(keys);
         else if(guideVisible) handleGuide(keys);
-        else { if(keys&KEY_START) running=false; else handleMain(keys); }
-        pumpPreview();
-        C3D_FrameBegin(C3D_FRAME_SYNCDRAW); drawAll(); C2D_Flush(); C3D_FrameEnd(0);
+        else handleMain(keys);
+        pumpPreview(); pumpDestScan();
+        if(!loadingVisible && !guideVisible && !languagePromptVisible && !copyBusy && copyResult==COPY_RESULT_NONE && !recoveryNotice.empty()) {
+            pendingOutputPath=recoveryPath; destPath=parentPath(recoveryPath);
+            showCopyResult(COPY_RESULT_CANCELLED,recoveryNotice.c_str()); recoveryNotice.clear();
+        }
+        const u64 now=osGetTime();
+        const u64 interval=(loadingVisible || copyBusy || previewing || destScanBusy)?33:100;
+        if(keys || !lastFrame || now-lastFrame>=interval) {
+            if(C3D_FrameBegin(C3D_FRAME_SYNCDRAW)) { drawAll(); C2D_Flush(); C3D_FrameEnd(0); lastFrame=now; }
+        }
         gspWaitForVBlank();
     }
-    scanCancelled=true; copyCancelled=true;
+    scanCancelled=true; copyCancelled=true; destScanCancel=true; requestPreviewStop();
+    if(destScanThread) { threadJoin(destScanThread,U64_MAX); threadFree(destScanThread); }
     if(scanWorkerThread) { threadJoin(scanWorkerThread,U64_MAX); threadFree(scanWorkerThread); }
     if(copyWorkerThread) { threadJoin(copyWorkerThread,U64_MAX); threadFree(copyWorkerThread); }
     stopPreview(); for(int i=0;i<AUDIO_BUFFERS;i++) if(audioMemory[i]) linearFree(audioMemory[i]);
