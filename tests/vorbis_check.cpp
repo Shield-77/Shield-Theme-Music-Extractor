@@ -13,6 +13,7 @@ static void check(const char *path,uint64_t expected,bool valid) {
     rewind(f);
     uint64_t got=0,total=0;
     bool ok=shieldvorbis::validate(f,[](){return false;},[&](uint64_t n,uint64_t t){got=n;total=t;});
+    std::cerr<<path<<": valid="<<ok<<" expected-valid="<<valid<<" decoded="<<got<<" total="<<total<<" expected-frames="<<expected<<std::endl;
     assert(ok==valid);
     if(valid) { assert(got==expected && total==expected); std::cout<<path<<": "<<got<<" PCM frames PASS\n"; }
     else std::cout<<path<<": rejected incompatible chained stream PASS\n";
