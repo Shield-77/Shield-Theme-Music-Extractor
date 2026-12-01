@@ -16,6 +16,7 @@
 #include <vector>
 #include <atomic>
 #include <errno.h>
+#include <fcntl.h>
 #include "../include/shield_language_choice.h"
 
 static const char *THEMES_DIR = "sdmc:/themes";
@@ -180,6 +181,7 @@ static std::string translateUiText(const std::string &s) {
         {"Erreur de décodage OGG ou flux chaîné incompatible.","OGG decoding error or incompatible chained stream."}, {"Fin de l'écoute.","Preview ended."},
         {"Impossible d'ouvrir ce dossier SD.","Cannot open SD folder."}, {"Liste limitée pour accélérer l'exploration.","Folder list limit reached."},
         {"Ce dossier n'est plus accessible.","This folder is no longer accessible."}, {"Copie non terminée.","Copy incomplete."},
+        {"Espace libre insuffisant sur la carte SD.","Not enough free space on the SD card."},
         {"Destination occupée ou non valide.","Destination exists or is invalid."}, {"Copie réussie; sauvegarde .bak conservée.","Copy succeeded; .bak retained."},
         {"Restauration impossible; ancienne copie conservée en .bak.","Restore failed; original retained as .bak."},
         {"Copie annulée.","Copy cancelled."}, {"Le fichier est prêt dans le dossier indiqué.","File ready in selected folder."},
@@ -265,6 +267,7 @@ static long previewMemoryTell(void *datasource) {
 static ov_callbacks previewMemoryCallbacks={previewMemoryRead,previewMemorySeek,previewMemoryClose,previewMemoryTell};
 static void stopPreview();
 static std::string siblingTemp(const std::string &dest,const char *suffix);
+static FILE *openExclusive(const std::string &path);
 static bool zipFindBgm(const std::string &zip,std::string &entry,u64 &fileSize) {
     struct archive *a=archive_read_new(); if(!a) return false;
     archive_read_support_filter_none(a); archive_read_support_format_zip(a);
@@ -328,7 +331,7 @@ static bool extractPreviewToDisk(const Track &t) {
             if(p && t.entry==p) {
                 la_int64_t size=archive_entry_size(e);
                 if(archive_entry_filetype(e)!=AE_IFREG || size<=0 || size>MAX_OGG_BYTES || (u64)size!=t.size) break;
-                FILE *out=fopen(previewTempPath.c_str(),"wb");
+                FILE *out=openExclusive(previewTempPath);
                 if(out) {
                     previewFromTemp=true;
                     char *buf=(char*)malloc(32768);
@@ -397,7 +400,10 @@ static void beginThemeScan(bool guideAfter=false) {
     showGuideAfterScan=guideAfter; loadingVisible=true; scanStartedAt=osGetTime();
     scanWorkerThread=threadCreate(scanWorker,NULL,64*1024,0x3F,-2,false);
     if(!scanWorkerThread) {
-        scanWorker(NULL);
+        loadingVisible=false;
+        setToast(uiLanguage.french?"Impossible de démarrer la recherche.":"Cannot start scan.",3600);
+        if(languagePromptAfterScan) { languagePromptVisible=true; languagePromptAfterScan=false; }
+        else if(showGuideAfterScan) { guideVisible=true; guidePage=0; showGuideAfterScan=false; }
     }
 }
 static void finishThemeScan() {
@@ -407,7 +413,7 @@ static void finishThemeScan() {
         threadFree(scanWorkerThread);
         scanWorkerThread=nullptr;
     }
-    tracks.swap(scanResults); selected=0; firstVisible=0; loadingVisible=false;
+    tracks.swap(scanResults); std::vector<Track>().swap(scanResults); selected=0; firstVisible=0; loadingVisible=false;
     if(scanRootMissing) setToast(uiLanguage.french?"Dossier SD:/themes inaccessible.":"Cannot access SD:/themes.",3600);
     else if(scanTruncated) setToast(uiLanguage.french?"Recherche limitée : certains thèmes peuvent manquer.":"Scan limit reached: some themes may be missing.",4500);
     else if(tracks.empty()) setToast("Aucun BGM.ogg trouvé dans SD:/themes.",3600);
@@ -580,6 +586,13 @@ static void pumpPreview() {
 static bool pathExists(const std::string &p) {
     struct stat st; return stat(p.c_str(),&st)==0;
 }
+static FILE *openExclusive(const std::string &p) {
+    int fd=open(p.c_str(),O_WRONLY|O_CREAT|O_EXCL,0666);
+    if(fd<0) return nullptr;
+    FILE *f=fdopen(fd,"wb");
+    if(!f) { close(fd); remove(p.c_str()); }
+    return f;
+}
 static std::string siblingTemp(const std::string &dest,const char *suffix) {
     const auto slash=dest.find_last_of('/');
     if(slash==std::string::npos) return "";
@@ -649,15 +662,36 @@ static bool validateStaged(const std::string &p,u64 expected) {
     if(ov_open(f,&check,nullptr,0)<0) { fclose(f); return false; }
     vorbis_info *info=ov_info(&check,0);
     bool ok=info && (info->channels==1 || info->channels==2) && info->rate>=8000 && info->rate<=96000;
-    ov_clear(&check);
-    return ok;
+    const int channels=ok?info->channels:0;
+    const long rate=ok?info->rate:0;
+    const ogg_int64_t expectedFrames=ok?ov_pcm_total(&check,-1):0;
+    u64 frames=0;
+    char *pcm=ok?(char*)malloc(8192):nullptr;
+    if(!pcm || expectedFrames<=0) ok=false;
+    while(ok && !copyCancelled.load()) {
+        int stream=0;
+        long n=ov_read(&check,pcm,8192,&stream);
+        if(n==0) break;
+        if(n<0) { ok=false; break; }
+        vorbis_info *current=ov_info(&check,stream);
+        if(!current || current->channels!=channels || current->rate!=rate || n%(channels*2)!=0) { ok=false; break; }
+        frames+=(u64)n/(channels*2);
+        if(frames>(u64)expectedFrames) { ok=false; break; }
+    }
+    free(pcm); ov_clear(&check);
+    return ok && !copyCancelled.load() && frames==(u64)expectedFrames;
 }
 static void copyWorker(void *) {
     workerResult=COPY_RESULT_FAILED;
     workerDetail="Copie non terminée.";
+    FS_ArchiveResource resource;
+    if(R_SUCCEEDED(FSUSER_GetSdmcArchiveResource(&resource)) && (u64)resource.freeClusters*resource.clusterSize<copyTrack.size) {
+        workerDetail="Espace libre insuffisant sur la carte SD.";
+        copyFinished=true; return;
+    }
     const std::string temp=siblingTemp(copyOutput,"tmp");
     if(!temp.empty()) {
-        FILE *out=fopen(temp.c_str(),"wb");
+        FILE *out=openExclusive(temp);
         if(out) {
             u64 written=0;
             bool ok=writeStaged(copyTrack,out,written);
@@ -777,6 +811,7 @@ static void finishCopy() {
 }
 static void beginCopy(bool useThemeName) {
     if(selected>=tracks.size()) return;
+    if(!isDir(destPath)) { showCopyResult(COPY_RESULT_FAILED,"Ce dossier n'est plus accessible."); return; }
     std::string filename=useThemeName?safeFilename(tracks[selected].title)+".ogg":"BGM.ogg";
     pendingOutputPath=joinPath(destPath,filename);
     if(filename.size()>255 || pendingOutputPath.size()>MAX_SD_PATH_BYTES) {
@@ -852,7 +887,7 @@ static void drawTopScreen() {
         drawText("SD:/themes puis appuie sur X.",31,140,0.39f,C_MUTED);
         drawText("ZIP et dossiers sont pris en charge.",31,168,0.36f,C_MUTED);
     }
-    if(!toast.empty() && osGetTime()<toastUntil) {
+    if(!toast.empty() && osGetTime()<toastUntil && !previewing) {
         rect(22,178,356,34,RGBA(19,51,73));
         drawText(fitText(translateUiText(toast),54),31,185,0.31f,C_WHITE);
     }
@@ -872,7 +907,7 @@ static void drawMainBottom() {
         rect(12,y,i==selected?2:1,24,i==selected?C_CYAN:C_EDGE);
         musicNote(20,y+3,0.48f,i==selected?C_BG:C_CYAN);
         drawText(fitText(tracks[i].title,23),41,y+3,0.32f,i==selected?C_BG:C_WHITE);
-        drawText(tracks[i].zipped?"ZIP":"DOS",258,y+5,0.23f,i==selected?C_BG:C_MUTED);
+        drawText(tracks[i].zipped?"ZIP":(uiLanguage.french?"DOS":"DIR"),258,y+5,0.23f,i==selected?C_BG:C_MUTED);
     }
     rect(17,172,136,30,C_PANEL2); rect(17,172,136,1,C_CYAN); rect(17,201,136,1,C_CYAN);
     rect(17,172,1,30,C_CYAN); rect(152,172,1,30,C_CYAN); rect(30,180,10,12,C_CYAN); rect(32,178,10,12,C_CYAN); drawText("COPIER",57,180,0.31f,C_WHITE);
@@ -1082,7 +1117,7 @@ static void handleLanguagePrompt(u32 keys) {
 }
 static void handleMain(u32 keys) {
     if(copyResult!=COPY_RESULT_NONE) {
-        if(keys&(KEY_A|KEY_B)) copyResult=COPY_RESULT_NONE;
+        if(keys&(KEY_A|KEY_B)) { copyResult=COPY_RESULT_NONE; firstVisible=selected>=4?selected-4:0; }
         return;
     }
     if(confirmOverwrite) {
@@ -1098,7 +1133,7 @@ static void handleMain(u32 keys) {
     }
     if(selectingDestination) {
         if(keys&KEY_B) {
-            if(destPath=="sdmc:/") selectingDestination=false;
+            if(destPath=="sdmc:/") { selectingDestination=false; firstVisible=selected>=4?selected-4:0; }
             else { destPath=parentPath(destPath); readDestDirs(); firstVisible=0; }
             return;
         }
@@ -1118,7 +1153,12 @@ static void handleMain(u32 keys) {
             destPath=destDirs[destSelected-1].path; readDestDirs(); firstVisible=0; return;
         }
         if(keys&KEY_X) {
-            if(destSelected>0 && destSelected-1<destDirs.size()) destPath=destDirs[destSelected-1].path;
+            if(destSelected>0 && destSelected-1<destDirs.size()) {
+                const std::string candidate=destDirs[destSelected-1].path;
+                if(!isDir(candidate)) { setToast("Ce dossier n'est plus accessible."); return; }
+                destPath=candidate;
+                readDestDirs(); firstVisible=0;
+            }
             chooseDestination(); return;
         }
         return;
