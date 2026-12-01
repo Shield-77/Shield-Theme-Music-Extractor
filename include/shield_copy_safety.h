@@ -65,5 +65,29 @@ inline Recovery recovery(State dest,State backup) {
     if(dest==State::Regular && backup==State::Missing) return Recovery::Clear;
     return Recovery::Hold;
 }
+enum class Install { Success, BackupKept, JournalKept, Failed, DestinationInvalid, JournalUnavailable, RestoreFailed };
+template<class Ops>
+Install install(const Record &r,bool overwrite,Ops &fs) {
+    if(!validRecord(r) || fs.state(r.temp)!=State::Regular) return Install::DestinationInvalid;
+    const auto dest=fs.state(r.dest);
+    if(dest==State::Missing)
+        return fs.move(r.temp,r.dest)?Install::Success:Install::Failed;
+    if(dest!=State::Regular || !overwrite) return Install::DestinationInvalid;
+    if(fs.state(r.backup)!=State::Missing || !fs.record(r)) return Install::JournalUnavailable;
+    if(!fs.move(r.dest,r.backup)) {
+        if(fs.state(r.dest)==State::Regular && fs.state(r.backup)==State::Missing) {
+            fs.clear(); return Install::Failed;
+        }
+        return Install::RestoreFailed;
+    }
+    if(!fs.move(r.temp,r.dest)) {
+        if(fs.state(r.dest)==State::Missing && fs.state(r.backup)==State::Regular && fs.move(r.backup,r.dest)) {
+            fs.clear(); return Install::Failed;
+        }
+        return Install::RestoreFailed;
+    }
+    if(!fs.erase(r.backup)) return Install::BackupKept;
+    return fs.clear()?Install::Success:Install::JournalKept;
+}
 }
 #endif

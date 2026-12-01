@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euxo pipefail
           apt-get update
-          apt-get install -y --no-install-recommends curl unzip python3 ca-certificates g++
+          apt-get install -y --no-install-recommends curl unzip python3 ca-certificates g++ libogg-dev zlib1g-dev
           dkp-pacman -Syu --noconfirm --needed 3ds-dev 3ds-libarchive 3ds-libvorbisidec 3ds-libogg
           command -v curl
           command -v unzip
@@ -40,6 +40,8 @@ jobs:
           set -euxo pipefail
           /usr/bin/g++ -std=c++14 -Wall -Wextra -Werror tests/copy_safety.cpp -o /tmp/shield-copy-safety
           /tmp/shield-copy-safety
+          /usr/bin/g++ -std=c++14 -Wall -Wextra -Werror tests/ogg_check.cpp -logg -lz -o /tmp/shield-ogg-check
+          /tmp/shield-ogg-check
 
       - name: Install Linux CIA packaging tools
         run: |

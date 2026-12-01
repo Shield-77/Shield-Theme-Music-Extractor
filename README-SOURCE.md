@@ -62,6 +62,8 @@ The application code and original artwork are licensed under MIT; see [LICENSE](
 
 ## v1.0.6 test branch
 
-Copies are staged in the destination directory, checked for size and complete Vorbis decoding, then installed. Existing files are backed up before replacement. The app refuses to write audio under `sdmc:/themes/`. A recovery journal in `sdmc:/3ds/ShieldThemeAudio/copy.pending` records interrupted replacements. If recovery is ambiguous, both files are kept; inspect the reported backup or journal before removing anything. FAT/SD power loss cannot be made fully atomic by an application.
+Copies are staged in the destination directory, checked for size, source/readback CRC32, complete Ogg pages and complete Vorbis decoding, then installed. Existing files are backed up before replacement. The app refuses to write audio under `sdmc:/themes/`. A recovery journal in `sdmc:/3ds/ShieldThemeAudio/copy.pending` records interrupted replacements. If recovery is ambiguous, both files are kept; inspect the reported backup or journal before removing anything. FAT/SD power loss cannot be made fully atomic by an application.
 
-Copy and validation progress are separate; B requests cancellation before finalization. Destination scans and ZIP preview preparation are performed on worker threads. The source remains OGG Vorbis-only; BCSTM conversion is not included in this test build.
+Copy, Ogg container/readback verification and audio decoding progress are separate; B requests cancellation before finalization. Destination scans and ZIP preview preparation are performed on worker threads. The source remains OGG Vorbis-only; BCSTM conversion is not included in this test build.
+
+The original screen targets, renderer and layout are retained. The UI redraws at a reduced rate while idle. Status messages appear in the existing header subtitle area instead of covering controls. Touch selects rows and opens the destination picker; destructive overwrite confirmation still requires A.
