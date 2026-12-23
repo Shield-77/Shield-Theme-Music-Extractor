@@ -1,3 +1,21 @@
+
+
+> [!NOTE]
+> ### SHIELD: The Undefined End
+>
+> Active development is on hold until summer 2027
+> (July/August) at the earliest, for personal and
+> financial reasons.
+>
+> All SHIELD projects remain free and open source.
+> Community contributions are still welcome.
+>
+> No confirmed return date.
+>
+> — Shield-77 
+
+
+
 # SHIELD Theme Music Extractor
 **Codex was used to develop this tool.**
 
